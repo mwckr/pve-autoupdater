@@ -270,6 +270,7 @@ case "$action" in
     if grep -qx "$id" "$M/state/fail-apt" 2>/dev/null; then echo "E: Unable to correct problems, you have held broken packages."; exit 100; fi
     n=$((n+core))
     echo "Reading package lists..."; echo "Setting up pkg1 (1.1) ..."
+    [ "${LC_ALL:-}" = C ] || { echo "$n aktualisiert, 1 neu installiert, 0 zu entfernen und 0 nicht aktualisiert."; exit 0; }
     echo "$n upgraded, 1 newly installed, 0 to remove and 0 not upgraded."; exit 0 ;;
   autoremove) echo "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded."; exit 0 ;;
   *) exit 0 ;;

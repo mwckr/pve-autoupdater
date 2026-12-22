@@ -335,7 +335,7 @@ echo "##CLEAN freed=$((after - before)) free_mb=$after"
 EOS
 
 read -r -d '' GUEST_PKG_SCRIPT <<'EOS' || true
-export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a LC_ALL=C   # the package count is parsed from English output
 T=""
 command -v timeout >/dev/null 2>&1 && T="timeout $UPD_TIMEOUT"
 pm=none
