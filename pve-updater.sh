@@ -329,9 +329,23 @@ upd_clean() {
 }
 EOS
 
-read -r -d '' GUEST_CLEAN_SCRIPT <<'EOS' || true
-before=$(free_mb); upd_clean; after=$(free_mb)
-echo "##CLEAN freed=$((after - before)) free_mb=$after"
+# A crash-looping service with Restart=always never becomes "failed", so its restart count matters too.
+# Left out: oneshot jobs (motd-news, …) and gettys, which often fail in containers without consequence.
+read -r -d '' GUEST_FINAL_SCRIPT <<'EOS' || true
+before=$(free_mb); [ "$UPD_CLEANUP" = true ] && upd_clean; after=$(free_mb)
+down=$(
+    command -v systemctl >/dev/null 2>&1 && systemctl show '*.service' -p Id -p Type -p ActiveState -p SubState -p NRestarts 2>/dev/null | awk -F= '
+        function check() { if (type != "oneshot" && id !~ /getty/ && (active == "failed" || sub_state == "auto-restart" || restarts >= 5)) print id }
+        /^$/ { check(); id = type = active = sub_state = ""; restarts = 0 }
+        $1 == "Id" { id = $2; sub(/\.service$/, "", id) }
+        $1 == "Type" { type = $2 }
+        $1 == "ActiveState" { active = $2 }
+        $1 == "SubState" { sub_state = $2 }
+        $1 == "NRestarts" { restarts = $2 + 0 }
+        END { check() }'
+    command -v docker >/dev/null 2>&1 && docker ps --filter status=restarting --format '{{.Names}}' 2>/dev/null
+)
+echo "##FINAL freed=$((after - before)) down=$(echo $down | tr ' ' ',')"
 EOS
 
 read -r -d '' GUEST_PKG_SCRIPT <<'EOS' || true
@@ -825,22 +839,28 @@ check_pool() {
     return 1
 }
 
-run_cleanup() {
-    [ "$CLEANUP" = true ] || return 0
-    if [ "$DRY_RUN" = true ]; then log "DRY-RUN: would clean package caches and old journals, then trim containers"; return 0; fi
-    local entry type id opts label res freed total=0 p
-    local script="UPD_JOURNAL_MB=$JOURNAL_MAX_MB"$'\n'"$GUEST_CLEAN_FN"$'\n'"$GUEST_CLEAN_SCRIPT"
-    log "CLEAN: package caches, journals above ${JOURNAL_MAX_MB} MB, fstrim"
+# Last visit to every guest: look for dead services, then clean up.
+run_final_pass() {
+    if [ "$DRY_RUN" = true ]; then log "DRY-RUN: would look for dead services, clean package caches and old journals, trim containers"; return 0; fi
+    local entry type id opts label res freed down total=0 p
+    local script="UPD_CLEANUP=$CLEANUP; UPD_JOURNAL_MB=$JOURNAL_MAX_MB"$'\n'"$GUEST_CLEAN_FN"$'\n'"$GUEST_FINAL_SCRIPT"
+    log "FINAL: looking for dead services (cleanup: $CLEANUP)"
     for entry in "${CLEAN_QUEUE[@]}"; do
         IFS='|' read -r type id opts label <<< "$entry"
-        if [ "$type" = vm ] && ! vm_prepare "$id" "$opts"; then log "WARN: $label -- cleanup skipped: $VM_REASON"; continue; fi
+        if [ "$type" = vm ] && ! vm_prepare "$id" "$opts"; then log "WARN: $label -- final pass skipped: $VM_REASON"; continue; fi
         guest_exec "$type" "$id" "$script" 300
-        res=$(grep '^##CLEAN' "$GUEST_OUT" | tail -n 1)
-        freed=$(kv "$res" freed)
-        if [ -n "$freed" ]; then total=$((total + freed)); else log "WARN: $label -- cleanup failed: $(tail -n 1 "$GUEST_OUT")"; fi
+        res=$(grep '^##FINAL' "$GUEST_OUT" | tail -n 1)
+        freed=$(kv "$res" freed); down=$(kv "$res" down)
+        if [ -n "$freed" ]; then total=$((total + freed)); else log "WARN: $label -- final pass failed: $(tail -n 1 "$GUEST_OUT")"; fi
+        if [ -n "$down" ]; then
+            log "FAIL: $label -- not running properly: $down"
+            FAIL_LIST+=("$label: service down: $down")
+        fi
+        [ "$CLEANUP" = true ] || continue
         # VMs trim themselves (fstrim.timer); that only reaches the pool with discard=on on the virtual disk
         [ "$type" = lxc ] && trim_ct "$id" "$label"
     done
+    [ "$CLEANUP" = true ] || return 0
     if [ "$NO_HOST" = false ] && [ "$UPDATE_PVE_HOST" = true ]; then
         apt-get clean >> "$LOG_FILE" 2>&1
         [ "$JOURNAL_MAX_MB" -gt 0 ] && journalctl -q --vacuum-size="${JOURNAL_MAX_MB}M" >> "$LOG_FILE" 2>&1
@@ -1604,7 +1624,7 @@ main() {
         log "PVE: host update skipped (disabled in settings.conf)"
     fi
 
-    run_cleanup
+    run_final_pass
     run_reboots
 
     log ""

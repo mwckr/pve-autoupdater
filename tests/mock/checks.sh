@@ -48,6 +48,19 @@ has   "$out"   'POOL: 70% used after trimming'     "full pool: trimming first ma
 has   "$out"   'OK: audiomuse-ai \(101\)'          "full pool: update continues after trimming"
 rm state/pool-after-trim; echo 72.01 > state/pool
 
+# dead services
+unit() { printf 'Type=%s\nNRestarts=%s\nId=%s.service\nActiveState=%s\nSubState=%s\n\n' "$@"; }
+{ unit simple 0 fine active running; unit simple 31 crashloop active running; unit simple 2 waiting activating auto-restart
+  unit oneshot 0 motd-news failed failed; unit idle 9 console-getty active running; unit notify 0 broken failed failed; } > state/services-101
+run --only 101,103,127 --no-host --no-apps
+has   "$ntfy"  'audiomuse-ai \(101\): service down: crashloop,waiting,broken(;|$)' "failed and crash-looping services are reported, harmless ones are not"
+has   "$ntfy"  'komodo-docker \(127\): service down: immich-server-1' "restarting Docker container is reported"
+hasnt "$ntfy"  'adguard \(103\): service'          "healthy guest is not mentioned"
+EXTRA_SETTINGS="CLEANUP=false" run --only 101 --no-host --no-apps
+has   "$ntfy"  'service down: crashloop'           "service check also works with CLEANUP=false"
+hasnt "$calls" 'pct fstrim|\] journalctl'                "CLEANUP=false cleans nothing"
+rm state/services-101
+
 # after the reboot
 echo stopped > state/status-102
 EXPECTED=$'101|lxc|audiomuse-ai|running\n102|lxc|radio|running' run --after-reboot

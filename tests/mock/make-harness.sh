@@ -79,7 +79,7 @@ echo "112" > state/fail-update
 : > state/calls.log
 : > state/ntfy.log
 echo "72.01" > state/pool
-rm -f state/snaps-* state/pvesh.count state/status-* state/agent-gone
+rm -f state/services-* state/snaps-* state/pvesh.count state/status-* state/agent-gone
 
 # ---------------- host-side mocks ----------------
 cat > bin/flock <<'EOF'
@@ -292,7 +292,12 @@ cat > bin/crontab <<'EOF'
 #!/usr/bin/env bash
 echo "${MOCK_CRONTAB:-}"
 EOF
-printf '#!/usr/bin/env bash\nexit 0\n' > bin/systemctl
+cat > bin/systemctl <<'EOF'
+#!/usr/bin/env bash
+# state/services-<id> holds what `systemctl show` prints in that guest
+[ "$1" = show ] && cat "${MOCK_ROOT:-/nonexistent}/state/services-${MOCK_CT:-x}" 2>/dev/null
+exit 0
+EOF
 
 cat > bin/dpkg <<'EOF'
 #!/usr/bin/env bash
@@ -343,6 +348,7 @@ case "$1" in
     esac ;;
   ps)
     args="$*"
+    case "$args" in *status=restarting*) [ "$id" = 127 ] && echo "immich-server-1"; exit 0 ;; esac
     if printf '%s' "$args" | grep -q -- '-q --filter'; then
       proj=$(printf '%s' "$args" | sed 's/.*project=//')
       stacks | awk -v p="$proj" '$1==p{ if ($2!="-") {n=split($2,a,","); for(i=1;i<=n;i++) print p"_"a[i]}; print p"_db"}'
@@ -378,8 +384,8 @@ for id in 110 112 117 127; do
     mkdir -p "state/stacks/$id/$s"; echo "services: {}" > "state/stacks/$id/$s/compose.yml"; echo "X=1" > "state/stacks/$id/$s/compose.env"
   done
 done
-cp bin/apt-get bin/dpkg bin/df bin/journalctl guest-deb/
-cp bin/apt-get bin/dpkg bin/df bin/journalctl bin/docker guest-deb-docker/
+cp bin/apt-get bin/dpkg bin/df bin/journalctl bin/systemctl guest-deb/
+cp bin/apt-get bin/dpkg bin/df bin/journalctl bin/systemctl bin/docker guest-deb-docker/
 cp bin/apk bin/df guest-alpine/
 cp bin/df guest-none/
 chmod +x bin/* guest-*/* fake-update-apps.sh
