@@ -14,14 +14,18 @@ There is **no inventory to maintain**. Guests are discovered from Proxmox on eve
    - updates **Docker Compose stacks** if Docker is installed. Only stacks that are currently running are considered, and only services whose image actually changed are recreated. Stopped stacks or services are never started.
    - runs `hooks/<ID>-post.sh` if present
    - checks the guest is **still running** (and starts it again if not)
-   - records whether a **reboot is pending**; reboots only if you enable it
+   - records whether a **reboot is pending**
 3. Runs the community-scripts **`update-apps.sh`** for containers that updated successfully and are either tagged `community-script` or carry the community `/usr/bin/update` tool (optional). Be aware that this phase is by far the slowest part of a run: every app's own updater runs in turn, often re-running apt and downloading the application, so 20 containers can take two to three hours. If that is too long for a weekly window, set `UPDATE_APPS=false` and run `./pve-updater.sh` with apps enabled less often, or keep it and accept the runtime.
 4. Updates the **PVE host** with `apt-get dist-upgrade`, which is what Proxmox recommends and what the GUI's Upgrade button runs. It refuses to continue if the upgrade would remove core Proxmox packages and waits for a running vzdump to finish. A reboot into a new kernel only happens with `AUTO_REBOOT_HOST=true` (see *Safety net*).
-5. Sends the **ntfy summary**. The exit code is non-zero if anything failed.
+5. **Cleans up**: empties the apt/apk caches, limits the systemd journal to `JOURNAL_MAX_MB` and runs `pct fstrim` so that deleted files free space in the LVM-thin pool again. Docker images of stacks that are no longer running and Docker volumes are never removed.
+6. Does the **pending reboots**, only if enabled. If the host reboots anyway, guests are not rebooted separately.
+7. Sends the **ntfy summary**. The exit code is non-zero if anything failed.
+
+Before step 2 the LVM-thin pool is checked. At `POOL_MAX_PERCENT` or above, all containers are trimmed first; if the pool is still too full, no guest is updated and you are told.
 
 ### VMs
 
-VMs are updated through the **QEMU guest agent** when it is installed (`qm guest exec`): no SSH, no IP addresses, nothing to configure. Inside the VM run `apt install qemu-guest-agent`, then enable *QEMU Guest Agent* under the VM's Options in the GUI.
+VMs are updated through the **QEMU guest agent** when it is installed (`qm guest exec`; the update itself runs detached in the VM, because it may upgrade and restart the agent): no SSH, no IP addresses, nothing to configure. Inside the VM run `apt install qemu-guest-agent`, then enable *QEMU Guest Agent* under the VM's Options in the GUI.
 
 Without an agent, or when the agent has exec disabled, the script falls back to **SSH as root**. It takes the IP from the agent or from `overrides.conf` and needs key auth, which `./setup-ssh.sh <VMID or IP>` sets up once.
 
@@ -71,7 +75,11 @@ crontab -e
 ```cron
 # Every Sunday at 3:00 AM
 0 3 * * 0 /root/pve-autoupdater/pve-updater.sh >> /root/pve-autoupdater/logs/cron.log 2>&1
+# Only with AUTO_REBOOT_HOST=true: start guests that did not come back after the reboot
+@reboot /root/pve-autoupdater/pve-updater.sh --after-reboot >> /root/pve-autoupdater/logs/cron.log 2>&1
 ```
+
+Proxmox does not retry a guest that fails to start at boot, for example because the NAS was not mounted yet. `--after-reboot` compares with the guests that ran before the reboot, starts the missing ones and notifies you only if there were any.
 
 Pick a time that does not overlap your backup job. If it does, the script copes (locked guests are retried, the host update waits), but the run takes longer.
 
@@ -100,7 +108,7 @@ Stopped guests are skipped automatically, so there is no need to tag something y
   qm  rollback 123 autoupd-20261025-030001 --start 1 # VM
   ```
   The notification includes the exact rollback command for every failed guest. Snapshots need storage that supports them (LVM-thin, ZFS, qcow2 on a directory). On storage that doesn't (raw files on NFS), the snapshot fails, a warning is reported, and the update proceeds; set `SNAPSHOT_REQUIRED=true` to make it skip such guests instead. Bind mounts are never part of a snapshot.
-- **Low disk guard.** A guest with less than `MIN_FREE_MB` free on `/` is not updated and reported as failed. Same for the host with `HOST_MIN_FREE_MB`.
+- **Low disk guard.** A guest with less than `MIN_FREE_MB` free on `/` gets its package cache and journal cleaned first. If that is not enough it is not updated and reported as failed. Same for the host with `HOST_MIN_FREE_MB`.
 - **Core package guard.** The host upgrade is simulated first. If it would remove `proxmox-ve`, `pve-manager`, `qemu-server`, `pve-container` or similar (the classic broken-repo failure), nothing is installed and you get a notification.
 - **Partial repo failures don't block security updates.** If `apt-get update` reports errors (an expired third-party key, the enterprise repo without a subscription), the upgrade still runs with what could be fetched and the guest is listed under *Warnings* until you fix the repo.
 - **Interrupted dpkg runs heal themselves.** `dpkg --configure -a` runs before every upgrade.
@@ -150,6 +158,7 @@ Priority is raised when anything fails. An aborted run sends a separate *ABORTED
 ./pve-updater.sh --no-host        # skip the PVE host update
 ./pve-updater.sh --no-apps        # skip the community-scripts app update phase
 ./pve-updater.sh --no-ntfy        # don't notify
+./pve-updater.sh --after-reboot   # for cron @reboot, see Setup
 ```
 
 Logs: `logs/latest.log` points at the current run, `logs/update-*.log` hold the per-run detail (including apt and docker output per guest), `logs/app-update-*.log` the community-scripts output. Old logs are deleted after `LOG_RETENTION_DAYS`.
@@ -197,6 +206,7 @@ cd /root/pve-autoupdater && git pull
 ```bash
 bash tests/mock/make-harness.sh      # generate the fakes
 bash tests/mock/run-test.sh --list   # then --dry-run, or a full run
+bash tests/mock/checks.sh            # assertions, takes a few minutes
 ```
 
 Nothing in it touches a real system.

@@ -25,12 +25,17 @@ SNAPSHOT_KEEP=2               # keep this many autoupd-* snapshots per guest, de
 SNAPSHOT_REQUIRED=false       # true: do NOT update a guest whose snapshot failed
 MIN_FREE_MB=500               # refuse to update a guest with less free space on /
 HOST_MIN_FREE_MB=2048         # same for the PVE host
+POOL_MAX_PERCENT=95           # LVM-thin pool this full: trim containers first, and update no guest if that does not help
+
+# ── Cleanup after the updates ──
+CLEANUP=true             # empty package caches, limit journals, hand deleted blocks back to the pool (fstrim)
+JOURNAL_MAX_MB=500       # keep this much systemd journal per guest and on the host (0 = don't touch journals)
 
 # ── What to update ──
 UPDATE_PVE_HOST=true     # apt dist-upgrade on the PVE host itself (reboot: see AUTO_REBOOT_HOST)
 UPDATE_DOCKER=true       # update running Docker Compose stacks in guests that have Docker
 APT_AUTOREMOVE=true      # apt-get autoremove after a successful upgrade (old kernels etc.)
-AUTO_REBOOT_LXC=false    # reboot containers that report a pending reboot (seconds of downtime)
+AUTO_REBOOT_LXC=false    # reboot containers that report a pending reboot (at the end of the run)
 AUTO_REBOOT_VM=false     # reboot VMs that report a pending reboot (new kernel)
 AUTO_REBOOT_HOST=false   # reboot the PVE host itself after a kernel update, 1 minute after the
                          # notification. Refused if any running guest lacks "Start at boot".

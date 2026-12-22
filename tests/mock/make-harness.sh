@@ -3,7 +3,14 @@
 set -e
 cd "$(dirname "$0")"
 M="$PWD"
-mkdir -p bin guest-deb guest-deb-docker guest-alpine guest-none state
+mkdir -p bin guest-deb guest-deb-docker guest-alpine guest-none guest-base state
+
+# Guests see ONLY these harmless tools plus their mocks. With /usr/bin in the PATH, a guest without
+# a mocked apt-get ran the real one and upgraded the machine the test was started on.
+rm -f guest-base/*
+for t in sh bash awk sed grep sort uniq head tail tr wc cut cat echo printf env uname date sleep timeout mv rm seq dirname kill setsid perl; do
+    src=$(PATH="${PATH//"$M/bin:"/}" type -P "$t") && ln -s "$src" "guest-base/$t"
+done
 
 cat > state/inventory.json <<'EOF'
 [
@@ -71,7 +78,8 @@ echo "109" > state/lowdisk
 echo "112" > state/fail-update
 : > state/calls.log
 : > state/ntfy.log
-rm -f state/snaps-* state/pvesh.count state/status-*
+echo "72.01" > state/pool
+rm -f state/snaps-* state/pvesh.count state/status-* state/agent-gone
 
 # ---------------- host-side mocks ----------------
 cat > bin/flock <<'EOF'
@@ -105,7 +113,7 @@ M="$(cd "$(dirname "$0")/.." && pwd)"
 id="$1"; shift
 prof=$(awk -v id="$id" '$1==id{print $2}' "$M/state/profiles"); prof="${prof:-none}"
 export MOCK_CT="$id" MOCK_ROOT="$M"
-export PATH="$M/guest-$prof:/usr/bin:/bin"
+export PATH="$M/guest-$prof:$M/guest-base"
 exec "$@"
 EOF
 
@@ -134,6 +142,7 @@ case "$cmd" in
     grep -vx "$1" "$M/state/snaps-$id" > "$M/state/snaps-$id.tmp" || true; mv "$M/state/snaps-$id.tmp" "$M/state/snaps-$id"; exit 0 ;;
   reboot|start)
     rm -f "$M/state/status-$id"; exit 0 ;;
+  fstrim) [ -f "$M/state/pool-after-trim" ] && cp "$M/state/pool-after-trim" "$M/state/pool"; exit 0 ;;
   *) echo "mock pct: unhandled $cmd" >&2; exit 2 ;;
 esac
 EOF
@@ -145,7 +154,7 @@ echo "qm $*" >> "$M/state/calls.log"
 cmd="$1"; shift
 inv() { perl -MJSON::PP -e 'local $/; my $d=decode_json(<STDIN>); for (@$d){ if ($_->{vmid}==$ARGV[0]) { print $_->{$ARGV[1]}//"", "\n"; exit } }' "$1" "$2" < "$M/state/inventory.json"; }
 case "$cmd" in
-  status) id="$1"; echo "status: $(inv "$id" status)" ;;
+  status) id="$1"; echo "status: $(cat "$M/state/status-$id" 2>/dev/null || inv "$id" status)" ;;
   config) echo "onboot: 1" ;;
   guest)
     sub="$1"; id="$2"; shift 2
@@ -166,14 +175,18 @@ case "$cmd" in
       exec)
         while [ $# -gt 0 ]; do case "$1" in --timeout) shift 2 ;; --) shift; break ;; *) shift ;; esac; done
         case "$id" in 124|113) echo "QEMU guest agent command 'guest-exec' has been disabled" >&2; exit 255 ;; esac
+        # the agent restarts during the upgrade: unreachable for two polls after the job was launched
+        gone=$(cat "$M/state/agent-gone" 2>/dev/null || echo 0)
+        if [ "$gone" -gt 0 ]; then echo $((gone - 1)) > "$M/state/agent-gone"; echo "Agent error: got timeout" >&2; exit 255; fi
         out=$("$M/bin/guest-run" "$id" "$@" 2>&1); rc=$?
+        case "$*" in *pve-updater-job.sh*libc6*) echo 2 > "$M/state/agent-gone" ;; esac
         OUT="$out" perl -MJSON::PP -e 'print encode_json({"exitcode"=>int($ARGV[0]),"exited"=>1,"out-data"=>$ENV{OUT}."\n"}),"\n"' "$rc" ;;
     esac ;;
   snapshot) id="$1"; echo "$2" >> "$M/state/snaps-$id"; exit 0 ;;
   listsnapshot)
     id="$1"; if [ -f "$M/state/snaps-$id" ]; then while read -r s; do echo "\`-> $s  2026-10-25 03:00:00  pve-updater"; done < "$M/state/snaps-$id"; fi; echo "    \`-> current  You are here!" ;;
   delsnapshot) id="$1"; grep -vx "$2" "$M/state/snaps-$id" > "$M/state/snaps-$id.tmp" || true; mv "$M/state/snaps-$id.tmp" "$M/state/snaps-$id"; exit 0 ;;
-  reboot|start) exit 0 ;;
+  reboot|start) rm -f "$M/state/status-$1"; exit 0 ;;
   *) echo "mock qm: unhandled $cmd" >&2; exit 2 ;;
 esac
 EOF
@@ -239,6 +252,7 @@ M="${MOCK_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 id="${MOCK_CT:-host}"
 echo "[$id] apt-get $*" >> "$M/state/calls.log"
 sim=0; action=""
+[ "$1" = clean ] && { [ -f "$M/state/clean-helps" ] && : > "$M/state/cleaned-$id"; exit 0; }
 for a in "$@"; do case "$a" in -s) sim=1 ;; update|upgrade|dist-upgrade|autoremove) action="$a" ;; esac; done
 case "$action" in
   update)
@@ -262,6 +276,23 @@ case "$action" in
 esac
 EOF
 
+cat > bin/lvs <<'EOF'
+#!/usr/bin/env bash
+echo "  $(cat "$(cd "$(dirname "$0")/.." && pwd)/state/pool")   3.09"
+EOF
+
+cat > bin/journalctl <<'EOF'
+#!/usr/bin/env bash
+M="${MOCK_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+echo "[${MOCK_CT:-host}] journalctl $*" >> "$M/state/calls.log"
+EOF
+
+cat > bin/crontab <<'EOF'
+#!/usr/bin/env bash
+echo "${MOCK_CRONTAB:-}"
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > bin/systemctl
+
 cat > bin/dpkg <<'EOF'
 #!/usr/bin/env bash
 exit 0
@@ -280,6 +311,7 @@ cat > bin/df <<'EOF'
 M="${MOCK_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 free=20000
 grep -qx "${MOCK_CT:-x}" "$M/state/lowdisk" 2>/dev/null && free=120
+[ -f "$M/state/cleaned-${MOCK_CT:-x}" ] && free=900
 echo "Filesystem 1M-blocks Used Available Use% Mounted on"
 echo "/dev/root 40000 20000 $free 50% /"
 EOF
@@ -345,8 +377,8 @@ for id in 110 112 117 127; do
     mkdir -p "state/stacks/$id/$s"; echo "services: {}" > "state/stacks/$id/$s/compose.yml"; echo "X=1" > "state/stacks/$id/$s/compose.env"
   done
 done
-cp bin/apt-get bin/dpkg bin/df guest-deb/
-cp bin/apt-get bin/dpkg bin/df bin/docker guest-deb-docker/
+cp bin/apt-get bin/dpkg bin/df bin/journalctl guest-deb/
+cp bin/apt-get bin/dpkg bin/df bin/journalctl bin/docker guest-deb-docker/
 cp bin/apk bin/df guest-alpine/
 cp bin/df guest-none/
 chmod +x bin/* guest-*/* fake-update-apps.sh

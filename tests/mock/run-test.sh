@@ -14,12 +14,15 @@ REPO="$(cd "$M/../.." && pwd)"
 SB="$M/sandbox"
 [ -x "$M/bin/pvesh" ] || { echo "run make-harness.sh first"; exit 1; }
 rm -rf "$SB"; mkdir -p "$SB/hooks" "$SB/logs"
-cp "$REPO/pve-updater.sh" "$SB/"
+mkdir -p "$SB/run"
+sed "s#cd /run #cd $SB/run #" "$REPO/pve-updater.sh" > "$SB/pve-updater.sh"   # the mocked VMs share this machine's /run
+[ -n "${EXPECTED:-}" ] && printf '%s\n' "$EXPECTED" > "$SB/logs/expected-running"
 cp "$M/settings.conf" "$SB/settings.conf"
+printf '%s\n' "${EXTRA_SETTINGS:-}" >> "$SB/settings.conf"
 [ -f "$M/overrides.conf" ] && cp "$M/overrides.conf" "$SB/overrides.conf"
 printf '%s\n' '#!/bin/sh' 'echo "post hook for n8n running"' > "$SB/hooks/119-post.sh"
 printf '%s\n' '#!/bin/sh' 'echo "pre hook for ollama"; exit 3' > "$SB/hooks/114-pre.sh"
-: > "$M/state/calls.log"; : > "$M/state/ntfy.log"; rm -f "$M/state/pvesh.count"
+: > "$M/state/calls.log"; : > "$M/state/ntfy.log"; rm -f "$M/state/pvesh.count" "$M/state/agent-gone" "$M/state/cleaned-"*
 [ -n "${KEEP_SNAPS:-}" ] || rm -f "$M/state/snaps-"*
 export PATH="$M/bin:$PATH" LANG=C.UTF-8 LC_ALL=C.UTF-8
 bash "$SB/pve-updater.sh" "$@"

@@ -12,12 +12,13 @@
 #      are actually running; only services whose image changed are recreated)
 #   5. runs the optional post-hook           (hooks/<ID>-post.sh)
 #   6. verifies the guest is still running   (restarts it if not)
-#   7. optionally reboots it if a reboot is pending (off by default)
 #
-# Then it optionally runs the community-scripts app updater, updates the
-# PVE host itself (apt dist-upgrade, as Proxmox recommends — never a reboot),
-# and sends ONE ntfy summary. If the run aborts for any reason you still get
-# a notification.
+# Before the first guest it checks the LVM-thin pool (and trims containers if it
+# is too full). After the guests it optionally runs the community-scripts app
+# updater, updates the PVE host itself (apt dist-upgrade, as Proxmox recommends),
+# cleans up (package caches, old journals, fstrim), does the pending reboots
+# (opt-in) and sends ONE ntfy summary. If the run aborts for any reason you
+# still get a notification.
 #
 # VMs are reached through the QEMU guest agent when it is installed, and
 # through SSH (key auth, see setup-ssh.sh) otherwise.
@@ -37,6 +38,7 @@
 #   ./pve-updater.sh --no-host       Skip the PVE host update
 #   ./pve-updater.sh --no-apps       Skip the community-scripts app update phase
 #   ./pve-updater.sh --no-ntfy       Don't send a notification
+#   ./pve-updater.sh --after-reboot  From cron @reboot: start guests that did not come back
 # ═══════════════════════════════════════════════════════════════════════
 
 set -uo pipefail
@@ -53,6 +55,7 @@ LOCK_DIR="/run/lock"
 LOCK_FILE="$LOCK_DIR/pve-updater.lock"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="$LOG_DIR/update-$TIMESTAMP.log"
+EXPECTED_FILE="$LOG_DIR/expected-running"   # written before a host reboot, read by --after-reboot
 SNAP_NAME="autoupd-$TIMESTAMP"
 SNAP_REGEX='autoupd-[0-9]{8}-[0-9]{6}'
 START_TIME=$(date +%s)
@@ -64,6 +67,7 @@ NODE="$(hostname)"
 
 DRY_RUN=false
 LIST_ONLY=false
+AFTER_REBOOT=false
 NO_HOST=false
 NO_APPS=false
 NO_NTFY=false
@@ -82,6 +86,7 @@ while [ $# -gt 0 ]; do
         --no-host|--skip-host) NO_HOST=true ;;
         --no-apps)        NO_APPS=true ;;
         --no-ntfy)        NO_NTFY=true ;;
+        --after-reboot)   AFTER_REBOOT=true ;;
         --force)          echo "NOTE: --force is obsolete (locking uses flock, stale locks cannot happen); ignoring." ;;
         -h|--help)        usage; exit 0 ;;
         *)                echo "ERROR: unknown argument '$1'"; usage; exit 2 ;;
@@ -134,6 +139,9 @@ MIN_FREE_MB="${MIN_FREE_MB:-500}"
 HOST_MIN_FREE_MB="${HOST_MIN_FREE_MB:-2048}"
 MAX_RUNTIME="${MAX_RUNTIME:-14400}"
 BACKUP_WAIT_MAX="${BACKUP_WAIT_MAX:-1800}"
+POOL_MAX_PERCENT="${POOL_MAX_PERCENT:-95}"
+CLEANUP="${CLEANUP:-true}"
+JOURNAL_MAX_MB="${JOURNAL_MAX_MB:-500}"
 VM_EXEC_METHOD="${VM_EXEC_METHOD:-auto}"
 VM_SSH_USER="${VM_SSH_USER:-root}"
 VM_IP_PREFIX="${VM_IP_PREFIX:-}"
@@ -141,7 +149,7 @@ VM_IP_PREFIX="${VM_IP_PREFIX:-}"
 # ── Validate ──
 is_uint() { [[ "$1" =~ ^[0-9]+$ ]]; }
 for v in APT_TIMEOUT DOCKER_TIMEOUT LOG_RETENTION_DAYS APP_UPDATE_TIMEOUT SNAPSHOT_KEEP \
-         MIN_FREE_MB HOST_MIN_FREE_MB MAX_RUNTIME BACKUP_WAIT_MAX; do
+         MIN_FREE_MB HOST_MIN_FREE_MB MAX_RUNTIME BACKUP_WAIT_MAX POOL_MAX_PERCENT JOURNAL_MAX_MB; do
     is_uint "${!v}" || die "settings.conf: $v must be a whole number (got '${!v}')"
 done
 case "$VM_EXEC_METHOD" in auto|agent|ssh) ;; *) die "settings.conf: VM_EXEC_METHOD must be auto, agent or ssh" ;; esac
@@ -168,8 +176,10 @@ STOPPED=0          # subset of SKIPPED
 PLANNED=0          # dry-run only: guests that would have been updated
 PKG_TOTAL=0        # packages upgraded across all guests
 declare -a FAIL_LIST=() WARN_LIST=() SKIP_LIST=() REBOOT_LIST=() REBOOTED_LIST=() DOCKER_LIST=() DEFERRED=() APP_IDS=()
+declare -a CLEAN_QUEUE=() REBOOT_QUEUE=()   # "type|id|options|label", handled after all updates
 PVE_STATUS=""
 APP_STATUS=""
+POOL_STATUS=""
 HOST_REBOOT_PENDING=false
 HOST_REBOOT=false   # decided at the end: reboot the host after the notification
 RUN_COMPLETED=false
@@ -260,9 +270,7 @@ start_watchdog() {
             kill -0 $$ 2>/dev/null || exit 0
         done
         echo "WATCHDOG: run exceeded MAX_RUNTIME=${MAX_RUNTIME}s, aborting" >> "$LOG_FILE"
-        command -v pkill >/dev/null 2>&1 && pkill -TERM -P $$ 2>/dev/null
-        sleep 5
-        kill -TERM $$ 2>/dev/null
+        kill -TERM $$ 2>/dev/null   # on_term stops the running command and exits
     ) &
     WATCHDOG_PID=$!
 }
@@ -310,6 +318,22 @@ fi
 echo "##PROBE pm=$pm free_mb=$free_mb docker=$docker stacks=$stacks"
 EOS
 
+# Only things that can be downloaded again, plus journal entries beyond JOURNAL_MAX_MB.
+read -r -d '' GUEST_CLEAN_FN <<'EOS' || true
+free_mb() { f=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}'); echo "${f:--1}"; }
+upd_clean() {
+    command -v apt-get >/dev/null 2>&1 && apt-get clean >/dev/null 2>&1
+    command -v apk >/dev/null 2>&1 && apk cache clean >/dev/null 2>&1
+    [ "$UPD_JOURNAL_MB" -gt 0 ] && command -v journalctl >/dev/null 2>&1 && journalctl -q --vacuum-size="${UPD_JOURNAL_MB}M" >/dev/null 2>&1
+    return 0
+}
+EOS
+
+read -r -d '' GUEST_CLEAN_SCRIPT <<'EOS' || true
+before=$(free_mb); upd_clean; after=$(free_mb)
+echo "##CLEAN freed=$((after - before)) free_mb=$after"
+EOS
+
 read -r -d '' GUEST_PKG_SCRIPT <<'EOS' || true
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 T=""
@@ -317,10 +341,12 @@ command -v timeout >/dev/null 2>&1 && T="timeout $UPD_TIMEOUT"
 pm=none
 command -v apt-get >/dev/null 2>&1 && pm=apt
 [ "$pm" = none ] && command -v apk >/dev/null 2>&1 && pm=apk
-free_mb=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}')
-[ -z "$free_mb" ] && free_mb=-1
+free_mb=$(free_mb)
 if [ "$pm" = none ]; then
     echo "##RESULT pm=none free_mb=$free_mb"; exit 0
+fi
+if [ "$free_mb" -ge 0 ] && [ "$free_mb" -lt "$UPD_MIN_FREE_MB" ]; then
+    upd_clean; free_mb=$(free_mb)
 fi
 if [ "$free_mb" -ge 0 ] && [ "$free_mb" -lt "$UPD_MIN_FREE_MB" ]; then
     echo "##RESULT pm=$pm free_mb=$free_mb lowdisk=1"; exit 0
@@ -377,7 +403,7 @@ elif command -v docker-compose >/dev/null 2>&1; then DC="docker-compose"
 else echo "##DOCKER present=yes compose=no"; exit 0; fi
 T=""
 command -v timeout >/dev/null 2>&1 && T="timeout $UPD_TIMEOUT"
-stacks=0; updated=0; errors=0; unhealthy=""
+stacks=0; updated=0; errors=0; failed=""
 projects=$(docker ps --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.project.config_files"}}|{{.Label "com.docker.compose.project.environment_file"}}' 2>/dev/null | grep -v '^|' | sort -u)
 while IFS='|' read -r proj wd cfgs envs; do
     [ -z "$proj" ] && continue
@@ -405,7 +431,7 @@ while IFS='|' read -r proj wd cfgs envs; do
     if ! pull_out=$(cd "$wd" && $T $DC -p "$proj" --project-directory "$wd" "$@" pull -q 2>&1); then
         echo "   FAIL: pull failed"
         echo "$pull_out" | tail -n 5 | sed 's/^/   /'
-        errors=$((errors + 1))
+        errors=$((errors + 1)); failed="$failed$proj,"
         continue
     fi
     changed=""
@@ -427,18 +453,18 @@ while IFS='|' read -r proj wd cfgs envs; do
         if [ -n "$bad" ]; then
             echo "   WARN: not healthy after update:"
             echo "$bad" | sed 's/^/     /'
-            errors=$((errors + 1)); unhealthy="$unhealthy$proj,"
+            errors=$((errors + 1)); failed="$failed$proj,"
         fi
     else
         echo "   FAIL: up failed"
         echo "$up_out" | tail -n 5 | sed 's/^/   /'
-        errors=$((errors + 1))
+        errors=$((errors + 1)); failed="$failed$proj,"
     fi
 done <<EOF
 $projects
 EOF
 docker image prune -f >/dev/null 2>&1 || true
-echo "##DOCKER present=yes stacks=$stacks updated=$updated errors=$errors unhealthy=${unhealthy%,}"
+echo "##DOCKER present=yes stacks=$stacks updated=$updated errors=$errors failed=${failed%,}"
 EOS
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -587,6 +613,67 @@ kill_child() {
     CHILD_PID=""
 }
 
+# ── VMs through the guest agent ──
+# The agent kills everything it started when it restarts, and upgrading qemu-guest-agent (or a
+# library it uses) restarts it: apt died halfway and left dpkg broken. So the script runs in its
+# own scope (not a service: needrestart would restart that) and the host polls for the result.
+read -r -d '' AGENT_LAUNCH <<'EOS' || true
+umask 077; cd /run || exit 1
+if [ -f pve-updater.pid ] && kill -0 "$(cat pve-updater.pid)" 2>/dev/null; then echo "a previous update is still running in this VM"; exit 1; fi
+rm -f pve-updater.pid pve-updater.rc
+printf '%s\n' "$1" > pve-updater.sh
+cat > pve-updater-job.sh <<'EOF'
+echo $$ > pve-updater.pid
+HOME=/root sh ./pve-updater.sh > pve-updater.out 2>&1
+echo $? > pve-updater.rc.tmp; mv pve-updater.rc.tmp pve-updater.rc
+EOF
+S=""; command -v systemd-run >/dev/null 2>&1 && S="systemd-run -q --scope --collect"
+setsid $S sh ./pve-updater-job.sh </dev/null >/dev/null 2>&1 &
+for i in 1 2 3 4 5; do [ -s pve-updater.pid ] && exit 0; sleep 1; done
+echo "could not start the update job"; exit 1
+EOS
+
+read -r -d '' AGENT_POLL <<'EOS' || true
+cd /run || exit 1
+alive=no; kill -0 "$(cat pve-updater.pid)" 2>/dev/null && alive=yes
+if [ -f pve-updater.rc ]; then cat pve-updater.out; exit "$(cat pve-updater.rc)"; fi
+echo "##AGENT alive=$alive"
+EOS
+
+# agent_call <id> <script> [arg] → output in $GUEST_OUT, returns the script's exit code (97: agent unreachable)
+agent_call() {
+    local id="$1" raw rc; shift
+    raw=$(mktemp "${TMPDIR:-/tmp}/pve-updater.raw.XXXXXX")
+    run_child timeout -k 30 90 qm guest exec "$id" --timeout 30 -- sh -c "$1" sh "${2:-}" </dev/null >"$raw" 2>&1
+    agent_exec_decode <"$raw" >"$GUEST_OUT" 2>&1
+    rc=$?
+    rm -f "$raw"
+    return "$rc"
+}
+
+agent_exec() {
+    local id="$1" script="$2" deadline=$(( SECONDS + $3 )) last_seen=$SECONDS rc
+    agent_call "$id" "$AGENT_LAUNCH" "$script" || return
+    while :; do
+        run_child sleep 3
+        agent_call "$id" "$AGENT_POLL"; rc=$?
+        if [ "$rc" -ne 97 ]; then
+            last_seen=$SECONDS
+            case "$(tail -n 1 "$GUEST_OUT")" in
+                "##AGENT alive=yes") ;;
+                "##AGENT alive=no") echo "the update job in the VM died without a result" >"$GUEST_OUT"; return 98 ;;
+                *) return "$rc" ;;
+            esac
+        elif [ $((SECONDS - last_seen)) -ge 300 ]; then
+            return 97   # $GUEST_OUT holds the message from qm
+        fi
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            agent_call "$id" 'kill -TERM -- "-$(cat /run/pve-updater.pid)"'
+            echo "timed out" >"$GUEST_OUT"; return 124
+        fi
+    done
+}
+
 # guest_exec <type> <id> <script> <timeout>
 # Output is written to the file $GUEST_OUT; the return code is the script's (124 on timeout).
 GUEST_OUT=""
@@ -600,16 +687,7 @@ guest_exec() {
             run_child timeout -k 30 $((t + 30)) pct exec "$id" -- sh -c "$script" </dev/null >"$GUEST_OUT" 2>&1
             ;;
         vm:agent)
-            raw=$(mktemp "${TMPDIR:-/tmp}/pve-updater.raw.XXXXXX")
-            run_child timeout -k 30 $((t + 60)) qm guest exec "$id" --timeout "$t" -- sh -c "$script" </dev/null >"$raw" 2>&1
-            rc=$?
-            if [ "$rc" -eq 124 ] || [ "$rc" -ge 128 ]; then
-                echo "qm guest exec terminated (rc $rc)" >"$GUEST_OUT"; rm -f "$raw"; return "$rc"
-            fi
-            agent_exec_decode <"$raw" >"$GUEST_OUT" 2>&1
-            rc=$?
-            rm -f "$raw"
-            return "$rc"
+            agent_exec "$id" "$script" "$t"
             ;;
         vm:ssh)
             raw=$(mktemp "${TMPDIR:-/tmp}/pve-updater.script.XXXXXX")
@@ -708,6 +786,68 @@ snapshot_guest() {
             log "WARN: $label -- could not delete old snapshot $s"
         fi
     done
+}
+
+# ═══════════════════════════════════════════════════════════════════════
+# Storage: thin pool check and cleanup
+# ═══════════════════════════════════════════════════════════════════════
+
+# Fullest LVM-thin pool in percent (data or metadata, whichever is higher), "" without thin pools
+pool_percent() {
+    LC_ALL=C lvs --noheadings -o data_percent,metadata_percent -S 'segtype=thin-pool' 2>/dev/null \
+        | tr -s ' ' '\n' | sort -rn | head -n 1 | cut -d. -f1
+}
+
+# Hands blocks of deleted files back to the pool. Never touches files; bind mounts are left out.
+trim_ct() {
+    timeout 600 pct fstrim "$1" --ignore-mountpoints >> "$LOG_FILE" 2>&1 || log "WARN: $2 -- fstrim failed"
+}
+
+# A full thin pool breaks every guest on it, so do not write to a nearly full one.
+check_pool() {
+    local inventory="$1" p id type name status tags rest
+    p=$(pool_percent)
+    [ -n "$p" ] || return 0
+    POOL_STATUS="$p%"
+    log "POOL: thin pool $p% used"
+    [ "$p" -ge "$POOL_MAX_PERCENT" ] || return 0
+    if [ "$DRY_RUN" = true ]; then log "DRY-RUN: would trim all containers first"; return 0; fi
+    log "POOL: at or above POOL_MAX_PERCENT=$POOL_MAX_PERCENT, trimming containers first"
+    while IFS='|' read -r id type name status tags rest; do
+        [ "$type" = lxc ] && [ "$status" = running ] || continue
+        has_opt "$(guest_options "$id" "$tags")" skip || trim_ct "$id" "$name ($id)" </dev/null
+    done <<< "$inventory"
+    p=$(pool_percent); POOL_STATUS+=" -> $p%"
+    log "POOL: $p% used after trimming"
+    [ "$p" -ge "$POOL_MAX_PERCENT" ] || return 0
+    log "FAIL: thin pool still $p% full, not updating any guest"
+    FAIL_LIST+=("thin pool $p% full, no guest was updated")
+    return 1
+}
+
+run_cleanup() {
+    [ "$CLEANUP" = true ] || return 0
+    if [ "$DRY_RUN" = true ]; then log "DRY-RUN: would clean package caches and old journals, then trim containers"; return 0; fi
+    local entry type id opts label res freed total=0 p
+    local script="UPD_JOURNAL_MB=$JOURNAL_MAX_MB"$'\n'"$GUEST_CLEAN_FN"$'\n'"$GUEST_CLEAN_SCRIPT"
+    log "CLEAN: package caches, journals above ${JOURNAL_MAX_MB} MB, fstrim"
+    for entry in "${CLEAN_QUEUE[@]}"; do
+        IFS='|' read -r type id opts label <<< "$entry"
+        if [ "$type" = vm ] && ! vm_prepare "$id" "$opts"; then log "WARN: $label -- cleanup skipped: $VM_REASON"; continue; fi
+        guest_exec "$type" "$id" "$script" 300
+        res=$(grep '^##CLEAN' "$GUEST_OUT" | tail -n 1)
+        freed=$(kv "$res" freed)
+        if [ -n "$freed" ]; then total=$((total + freed)); else log "WARN: $label -- cleanup failed: $(tail -n 1 "$GUEST_OUT")"; fi
+        # VMs trim themselves (fstrim.timer); that only reaches the pool with discard=on on the virtual disk
+        [ "$type" = lxc ] && trim_ct "$id" "$label"
+    done
+    if [ "$NO_HOST" = false ] && [ "$UPDATE_PVE_HOST" = true ]; then
+        apt-get clean >> "$LOG_FILE" 2>&1
+        [ "$JOURNAL_MAX_MB" -gt 0 ] && journalctl -q --vacuum-size="${JOURNAL_MAX_MB}M" >> "$LOG_FILE" 2>&1
+    fi
+    p=$(pool_percent)
+    [ -n "$p" ] && POOL_STATUS+="${POOL_STATUS:+ -> }$p%"
+    log "CLEAN: $total MB freed inside the guests${p:+, thin pool now $p%}"
 }
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -885,6 +1025,7 @@ process_guest() {
     fi
 
     log "START: $label$via"
+    CLEAN_QUEUE+=("$type|$id|$opts|$label")
     local snap="" guest_failed=false pkgs=0 reboot=no cs_update=""
 
     # ── Snapshot ──
@@ -906,7 +1047,7 @@ process_guest() {
     # ── OS packages ──
     if [ "$do_apt" = true ]; then
         local is_vm=0; [ "$type" = vm ] && is_vm=1
-        local script="UPD_TIMEOUT=$APT_TIMEOUT; UPD_IS_VM=$is_vm; UPD_AUTOREMOVE=$APT_AUTOREMOVE; UPD_MIN_FREE_MB=$MIN_FREE_MB"$'\n'"$GUEST_PKG_SCRIPT"
+        local script="UPD_TIMEOUT=$APT_TIMEOUT; UPD_IS_VM=$is_vm; UPD_AUTOREMOVE=$APT_AUTOREMOVE; UPD_MIN_FREE_MB=$MIN_FREE_MB; UPD_JOURNAL_MB=$JOURNAL_MAX_MB"$'\n'"$GUEST_CLEAN_FN"$'\n'"$GUEST_PKG_SCRIPT"
         local out res pm
         # APT_TIMEOUT applies per apt command inside the guest (update, upgrade, autoremove);
         # the outer budget only guards against a hung pct/qm/ssh.
@@ -982,9 +1123,9 @@ process_guest() {
             local stacks updated errors
             stacks=$(kv "$res" stacks); updated=$(kv "$res" updated); errors=$(kv "$res" errors)
             if [ "${errors:-0}" -gt 0 ]; then
-                local unhealthy; unhealthy=$(kv "$res" unhealthy)
-                log "FAIL: $label -- docker: $errors of $stacks stack(s) had errors${unhealthy:+ (unhealthy: $unhealthy)}$snap_hint"
-                FAIL_LIST+=("$label: docker $errors/$stacks stacks failed${unhealthy:+ ($unhealthy)}$snap_hint"); guest_failed=true
+                local failed; failed=$(kv "$res" failed)
+                log "FAIL: $label -- docker: $errors of $stacks stack(s) had errors: $failed$snap_hint"
+                FAIL_LIST+=("$label: docker $errors/$stacks stacks failed ($failed)$snap_hint"); guest_failed=true
             else
                 log "OK: $label -- docker: $stacks stack(s), $updated updated"
                 [ "${updated:-0}" -gt 0 ] && DOCKER_LIST+=("$label: $updated/$stacks")
@@ -1010,6 +1151,9 @@ process_guest() {
         fi
     fi
 
+    # Queued even if a Docker stack failed: the package upgrade itself went through.
+    [ "$reboot" = yes ] && REBOOT_QUEUE+=("$type|$id|$opts|$label")
+
     if [ "$guest_failed" = true ]; then
         ((FAILED++)); return 0
     fi
@@ -1021,16 +1165,6 @@ process_guest() {
             *,community-script,*|*,proxmox-helper-scripts,*) APP_IDS+=("$id") ;;
             *) [ "$cs_update" = yes ] && APP_IDS+=("$id") ;;
         esac
-    fi
-
-    # ── Reboot if pending (opt-in) ──
-    if [ "$reboot" = yes ]; then
-        local allow="$AUTO_REBOOT_LXC"; [ "$type" = vm ] && allow="$AUTO_REBOOT_VM"
-        if [ "$allow" = true ]; then
-            reboot_guest "$type" "$id" "$label" || true
-        else
-            REBOOT_LIST+=("$label")
-        fi
     fi
     return 0
 }
@@ -1173,7 +1307,51 @@ plan_host_reboot() {
         WARN_LIST+=("PVE host reboot skipped: backup running")
         return 1
     fi
+    crontab -l 2>/dev/null | grep -q -- '--after-reboot' \
+        || WARN_LIST+=("nobody checks that all guests come back: add '@reboot $SCRIPT_DIR/pve-updater.sh --after-reboot' to the crontab")
+    printf '%s\n' "$inventory" | awk -F'|' '$4=="running"' > "$EXPECTED_FILE"
     HOST_REBOOT=true
+}
+
+# Pending reboots come last. If the host reboots anyway, the guests go down only once.
+run_reboots() {
+    [ "$DRY_RUN" = false ] || return 0
+    if [ "$AUTO_REBOOT_HOST" = true ] && [ "$HOST_REBOOT_PENDING" = true ] && [ -z "$ONLY_IDS" ] && plan_host_reboot; then
+        REBOOT_LIST=()
+        return 0
+    fi
+    local entry type id opts label allow
+    for entry in "${REBOOT_QUEUE[@]}"; do
+        IFS='|' read -r type id opts label <<< "$entry"
+        allow="$AUTO_REBOOT_LXC"; [ "$type" = vm ] && allow="$AUTO_REBOOT_VM"
+        if [ "$allow" != true ]; then REBOOT_LIST+=("$label"); continue; fi
+        [ "$type" = vm ] && vm_prepare "$id" "$opts"
+        reboot_guest "$type" "$id" "$label"
+    done
+}
+
+# --after-reboot: Proxmox does not retry a guest that failed to start at boot (NAS not mounted yet, …).
+after_reboot() {
+    [ -f "$EXPECTED_FILE" ] || return 0   # not a reboot of ours
+    local waited=0 id type name rest label
+    # pve-guests.service becomes active once "start at boot" has been through all guests
+    while { ! systemctl is-active -q pve-guests.service || pgrep -f ':startall:' >/dev/null; } && [ "$waited" -lt 1200 ]; do sleep 10; waited=$((waited + 10)); done
+    while IFS='|' read -r id type name rest; do
+        label="$name ($id)"
+        [ "$(guest_status "$type" "$id")" = running ] && continue
+        log "WARN: $label -- not running after the host reboot, starting it"
+        if [ "$type" = lxc ]; then timeout 120 pct start "$id"; else timeout 120 qm start "$id"; fi >> "$LOG_FILE" 2>&1 </dev/null 9>&-
+        if wait_running "$type" "$id" 90; then WARN_LIST+=("$label"); else FAIL_LIST+=("$label"); fi
+    done < "$EXPECTED_FILE"
+    rm -f "$EXPECTED_FILE"
+    if [ ${#FAIL_LIST[@]} -gt 0 ]; then
+        log "FAIL: still down after the host reboot: $(join_by ', ' "${FAIL_LIST[@]}")"
+        ntfy_send "Proxmox: guests DOWN after reboot" 5 "rotating_light" "Could not be started: $(join_by ', ' "${FAIL_LIST[@]}")${WARN_LIST[*]:+$'\n'Started on the second try: $(join_by ', ' "${WARN_LIST[@]}")}"
+        return 1
+    elif [ ${#WARN_LIST[@]} -gt 0 ]; then
+        ntfy_send "Proxmox: guests started late" 3 "warning" "Did not start at boot, running now: $(join_by ', ' "${WARN_LIST[@]}")"
+    fi
+    log "OK: all guests that ran before the reboot are running"
 }
 
 backup_running() {
@@ -1302,6 +1480,7 @@ send_summary() {
     fi
     [ -n "$APP_STATUS" ] && msg+=$'\n'"App updates: $APP_STATUS"
     msg+=$'\n'"PVE host: $PVE_STATUS"
+    [ -n "$POOL_STATUS" ] && msg+=$'\n'"Thin pool: $POOL_STATUS"
     [ "$HOST_REBOOT" = true ] && msg+=" -- REBOOTING in 1 minute (AUTO_REBOOT_HOST)"
     msg+=$'\n'"Duration: $((duration / 60))m $((duration % 60))s"
 
@@ -1369,6 +1548,7 @@ main() {
 
     mkdir -p "$LOG_DIR" "$HOOKS_DIR"
     acquire_lock
+    if [ "$AFTER_REBOOT" = true ]; then after_reboot; return; fi
     trap on_exit EXIT
     trap on_term TERM INT
     start_watchdog
@@ -1384,6 +1564,7 @@ main() {
 
     inventory=$(discover_guests) || { log "FAIL: could not discover guests via pvesh"; exit 1; }
     log "Discovered $(printf '%s\n' "$inventory" | grep -c .) guest(s) on $NODE"
+    check_pool "$inventory" || { inventory=""; UPDATE_APPS=false; }
 
     while IFS='|' read -r id type name status tags lock template; do
         [ -z "$id" ] && continue
@@ -1423,6 +1604,9 @@ main() {
         log "PVE: host update skipped (disabled in settings.conf)"
     fi
 
+    run_cleanup
+    run_reboots
+
     log ""
     log "════════════════════════════════════════════════════"
     log "  SUMMARY"
@@ -1439,12 +1623,9 @@ main() {
     [ ${#DOCKER_LIST[@]} -gt 0 ]   && log "  Docker updated: $(join_by ', ' "${DOCKER_LIST[@]}")"
     [ -n "$APP_STATUS" ]           && log "  App updates: $APP_STATUS"
     log "  PVE host: $PVE_STATUS"
+    [ -n "$POOL_STATUS" ] && log "  Thin pool: $POOL_STATUS"
     log "  Log: $LOG_FILE"
     log "════════════════════════════════════════════════════"
-
-    if [ "$AUTO_REBOOT_HOST" = true ] && [ "$HOST_REBOOT_PENDING" = true ] && [ "$DRY_RUN" = false ] && [ -z "$ONLY_IDS" ]; then
-        plan_host_reboot || true
-    fi
 
     send_summary
     RUN_COMPLETED=true
